@@ -28,6 +28,30 @@ contextBridge.exposeInMainWorld('electron', {
   setLocalConfig: (options) => {
     return ipcRenderer.invoke('set-local-config', options);
   },
+  // 扫描本网段 8000 端口上的 gv 服务
+  scanGvServer: () => {
+    return ipcRenderer.invoke('scan-gv-server');
+  },
+  // 订阅扫描进度（返回取消监听函数）
+  onScanGvServerProgress: (callback) => {
+    const listener = (_event, payload) => {
+      if (typeof callback === 'function') {
+        callback(payload);
+      }
+    };
+    ipcRenderer.on('scan-gv-server-progress', listener);
+    return () => {
+      ipcRenderer.removeListener('scan-gv-server-progress', listener);
+    };
+  },
+  // 校验 host 是否为 gv 服务（手动输入）
+  probeGvServerHost: (host) => {
+    return ipcRenderer.invoke('probe-gv-server-host', host);
+  },
+  // 写入 root_url 并加载 SPA
+  enterRootUrl: (options) => {
+    return ipcRenderer.invoke('enter-root-url', options);
+  },
   // 退出应用
   appQuit() {
     return ipcRenderer.invoke('app-quit');

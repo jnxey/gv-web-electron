@@ -21,6 +21,12 @@ const {
   deinitTxScanner
 } = require('./tx-scanner-bridge');
 const { getTxScannerUsbHostDiagnoseAsync } = require('./tx-scanner-usb-check');
+const {
+  GV_SERVER_PORT,
+  buildRootUrlFromHost,
+  probeServerAtIp,
+  scanSubnetForGvServer
+} = require('./server-discovery');
 const { SerialPort } = require('serialport');
 
 const execFileAsync = promisify(execFile);
@@ -408,6 +414,7 @@ function initIPC(mainWindow) {
   ipcMain.handle('set-local-config', (event, options) => {
     try {
       tools.setConfig(options);
+      reloadConfigFromDisk();
       return { ok: true };
     } catch (err) {
       console.error('[electron] set-local-config failed:', err);
@@ -416,6 +423,96 @@ function initIPC(mainWindow) {
         error: err instanceof Error ? err.message : String(err)
       };
     }
+  });
+
+  // 网段扫描 gv 服务（8000 + site_config 接口）；进度经 scan-gv-server-progress 推送
+  ipcMain.handle('scan-gv-server', async (event) => {
+    if (activeGvServerScanAbort) {
+      activeGvServerScanAbort.aborted = true;
+    }
+    const scanAbortSignal = { aborted: false };
+    activeGvServerScanAbort = scanAbortSignal;
+    try {
+      const scanResult = await scanSubnetForGvServer({
+        signal: scanAbortSignal,
+        onProgress: (progressPayload) => {
+          if (event.sender.isDestroyed()) {
+            return;
+          }
+          event.sender.send('scan-gv-server-progress', progressPayload);
+        }
+      });
+      return scanResult;
+    } catch (err) {
+      console.error('[electron] scan-gv-server failed:', err);
+      return {
+        found: false,
+        ip: '',
+        host: '',
+        rootUrl: '',
+        subnets: [],
+        scannedCount: 0,
+        error: err instanceof Error ? err.message : String(err)
+      };
+    } finally {
+      if (activeGvServerScanAbort === scanAbortSignal) {
+        activeGvServerScanAbort = null;
+      }
+    }
+  });
+
+  /**
+   * 手动输入时校验 host 是否可达 gv site_config。
+   * @param {string} host IP 或 IP:端口
+   */
+  ipcMain.handle('probe-gv-server-host', async (event, host) => {
+    const normalizedHost = normalizeGvServerHost(host);
+    if (!normalizedHost) {
+      return { ok: false, error: '无效的服务地址' };
+    }
+    const hostIp = extractIpFromHost(normalizedHost);
+    const hostPort = extractPortFromHost(normalizedHost, GV_SERVER_PORT);
+    const probeResult = await probeServerAtIp(hostIp, { port: hostPort });
+    if (!probeResult.ok) {
+      return { ok: false, error: '无法连接此地址或未识别为记账服务' };
+    }
+    return {
+      ok: true,
+      host: normalizedHost,
+      rootUrl: buildRootUrlFromHost(normalizedHost)
+    };
+  });
+
+  // 写入 root_url 后立即进入 SPA（初始化页自动发现或手动确认后）
+  ipcMain.handle('enter-root-url', async (event, options) => {
+    let rootUrl = options?.root_url;
+    if (!rootUrl && options?.host) {
+      const normalizedHost = normalizeGvServerHost(options.host);
+      if (!normalizedHost) {
+        return { ok: false, error: '无效的服务地址' };
+      }
+      rootUrl = buildRootUrlFromHost(normalizedHost);
+    }
+    if (!rootUrl || typeof rootUrl !== 'string') {
+      return { ok: false, error: '缺少 root_url' };
+    }
+    try {
+      tools.setConfig({ root_url: rootUrl });
+      reloadConfigFromDisk();
+    } catch (err) {
+      console.error('[electron] enter-root-url setConfig failed:', err);
+      return {
+        ok: false,
+        error: err instanceof Error ? err.message : String(err)
+      };
+    }
+    const win = mainWindow;
+    if (!win || win.isDestroyed()) {
+      return { ok: false, error: '主窗口不可用' };
+    }
+    setupRootUrlLoadFailureHandler(win);
+    loadRootUrl(win, { showLoading: true });
+    return { ok: true, root_url: rootUrl };
   });
 
   // 设置是否全屏
@@ -582,7 +679,69 @@ function initIPC(mainWindow) {
 
 /**************************************main*************************************************/
 let mainWindow;
-const config = tools.getConfig();
+let config = tools.getConfig();
+/** 进行中的网段扫描中止信号（新扫描会取消上一次） */
+let activeGvServerScanAbort = null;
+/** 避免 did-fail-load 离线处理重复注册 */
+let rootUrlLoadFailureHandlerAttached = false;
+
+/**
+ * 从磁盘重新加载 config 到模块级 config 变量。
+ */
+function reloadConfigFromDisk() {
+  config = tools.getConfig();
+}
+
+/**
+ * 规范化 host：trim；无端口时补 :8000。
+ * @param {string} host
+ * @returns {string}
+ */
+function normalizeGvServerHost(host) {
+  if (typeof host !== 'string') {
+    return '';
+  }
+  const trimmed = host.trim();
+  if (!trimmed) {
+    return '';
+  }
+  if (trimmed.includes(':')) {
+    return trimmed;
+  }
+  return `${trimmed}:${GV_SERVER_PORT}`;
+}
+
+/**
+ * 从 host 字符串取 IP 部分（IPv4）。
+ * @param {string} host
+ * @returns {string}
+ */
+function extractIpFromHost(host) {
+  const colonIndex = host.lastIndexOf(':');
+  if (colonIndex <= 0) {
+    return host;
+  }
+  return host.slice(0, colonIndex);
+}
+
+/**
+ * 从 host 取端口，缺省 defaultPort。
+ * @param {string} host
+ * @param {number} defaultPort
+ * @returns {number}
+ */
+function extractPortFromHost(host, defaultPort) {
+  const colonIndex = host.lastIndexOf(':');
+  if (colonIndex < 0) {
+    return defaultPort;
+  }
+  const portText = host.slice(colonIndex + 1);
+  const portNumber = Number(portText);
+  if (!Number.isFinite(portNumber) || portNumber <= 0) {
+    return defaultPort;
+  }
+  return portNumber;
+}
 
 // root_url 加载失败时展示离线提示页（见 offline.html）
 const ERR_ABORTED = -3; // 导航被中断（如重试时切换页面），不应视为连接失败
@@ -611,6 +770,10 @@ function showOfflinePage(win) {
 
 // 监听 root_url 主框架加载失败，跳转离线页
 function setupRootUrlLoadFailureHandler(win) {
+  if (rootUrlLoadFailureHandlerAttached) {
+    return;
+  }
+  rootUrlLoadFailureHandlerAttached = true;
   win.webContents.on('did-fail-load', (event, errorCode, errorDescription, validatedURL, isMainFrame) => {
     if (!isMainFrame) return; // 忽略子资源（图片、脚本等）失败
     if (errorCode === ERR_ABORTED) return; // 忽略主动取消的导航

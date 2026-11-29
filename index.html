@@ -11,28 +11,171 @@
 </head>
 <body>
 <script>
-  // 显示Loading
+  var scanInProgress = false;
+  var progressUnsubscribe = null;
+
+  // 显示全局 Loading 层
   function showLoading() {
     document.getElementById('loading').style.display = 'block';
   }
 
-  // 隐藏Loading
+  // 隐藏全局 Loading 层
   function hideLoading() {
     document.getElementById('loading').style.display = 'none';
   }
 
+  /**
+   * 更新扫描状态文案与进度条。
+   * @param {{ subnet?: string, current?: number, total?: number, statusText?: string }} payload
+   */
+  function updateScanStatus(payload) {
+    var statusEl = document.getElementById('scanStatusText');
+    var progressEl = document.getElementById('scanProgressText');
+  var subnetEl = document.getElementById('scanSubnetText');
+    if (payload.subnet && subnetEl) {
+      subnetEl.textContent = '网段：' + payload.subnet + '.0/24';
+    }
+    if (statusEl && payload.statusText) {
+      statusEl.textContent = payload.statusText;
+    }
+    if (progressEl && typeof payload.current === 'number' && typeof payload.total === 'number') {
+      progressEl.textContent = '进度：' + payload.current + ' / ' + payload.total;
+    }
+  }
+
+  // 扫描结束后恢复按钮、显示手动区
+  function showManualSection() {
+    var manualSection = document.getElementById('manualSection');
+    if (manualSection) {
+      manualSection.style.display = 'block';
+    }
+    var rescanBtn = document.getElementById('rescanBtn');
+    if (rescanBtn) {
+      rescanBtn.disabled = false;
+    }
+  }
+
+  /**
+   * 发现服务后写入并进入 SPA。
+   * @param {string} host
+   */
+  function applyHostAndEnter(host) {
+    showLoading();
+    return window.electron.enterRootUrl({ host: host }).then(function (result) {
+      hideLoading();
+      if (!result || !result.ok) {
+        var errMsg = (result && result.error) ? result.error : '进入服务失败';
+        alert(errMsg);
+        showManualSection();
+        return;
+      }
+    });
+  }
+
+  /**
+   * 执行网段自动扫描；命中则 enterRootUrl，否则展示手动表单。
+   */
+  function runAutoScan() {
+    if (scanInProgress || !window.electron || !window.electron.scanGvServer) {
+      showManualSection();
+      return;
+    }
+    scanInProgress = true;
+    var rescanBtn = document.getElementById('rescanBtn');
+    if (rescanBtn) {
+      rescanBtn.disabled = true;
+    }
+    var manualSection = document.getElementById('manualSection');
+    if (manualSection) {
+      manualSection.style.display = 'none';
+    }
+
+    updateScanStatus({
+      statusText: '正在扫描本网段服务…',
+      current: 0,
+      total: 0
+    });
+
+    if (progressUnsubscribe) {
+      progressUnsubscribe();
+      progressUnsubscribe = null;
+    }
+    progressUnsubscribe = window.electron.onScanGvServerProgress(function (progress) {
+      updateScanStatus({
+        subnet: progress.subnet,
+        current: progress.current,
+        total: progress.total,
+        statusText: '正在探测 ' + (progress.lastIp || '') + ' …'
+      });
+    });
+
+    window.electron.scanGvServer().then(function (scanResult) {
+      scanInProgress = false;
+      if (progressUnsubscribe) {
+        progressUnsubscribe();
+        progressUnsubscribe = null;
+      }
+
+      if (scanResult && scanResult.found && scanResult.host) {
+        updateScanStatus({
+          statusText: '已发现服务 ' + scanResult.host + '，正在连接…',
+          current: scanResult.scannedCount,
+          total: scanResult.scannedCount
+        });
+        return applyHostAndEnter(scanResult.host);
+      }
+
+      var subnetHint = '';
+      if (scanResult && scanResult.subnets && scanResult.subnets.length) {
+        subnetHint = scanResult.subnets.join('、');
+      }
+      updateScanStatus({
+        statusText: '未在本机网段发现服务' + (subnetHint ? '（' + subnetHint + '）' : '') + '，请手动输入。',
+        current: scanResult ? scanResult.scannedCount : 0,
+        total: scanResult ? scanResult.scannedCount : 0
+      });
+      showManualSection();
+    }).catch(function () {
+      scanInProgress = false;
+      if (progressUnsubscribe) {
+        progressUnsubscribe();
+        progressUnsubscribe = null;
+      }
+      updateScanStatus({ statusText: '扫描失败，请手动输入服务地址。' });
+      showManualSection();
+    });
+  }
+
+  // 手动确认：先 probe 再 enterRootUrl
   function handlerConfirm() {
     var domain = document.getElementById('domain').value;
-    if (!domain) return;
-    showLoading();
-    var result = confirm('确认设置此IP地址？请注意，设置成功后不可修改');
-    if (result) {
-      window.electron.setLocalConfig({ root_url: 'https://' + domain + '/gv-public/web/#/' });
-      alert('设置成功，重启后生效');
-      window.electron.appQuit();
+    if (!domain) {
+      return;
     }
-    hideLoading();
+    showLoading();
+    window.electron.probeGvServerHost(domain.trim()).then(function (probeResult) {
+      if (!probeResult || !probeResult.ok) {
+        hideLoading();
+        var probeErr = (probeResult && probeResult.error) ? probeResult.error : '无法连接此地址';
+        alert(probeErr);
+        return;
+      }
+      return applyHostAndEnter(probeResult.host);
+    }).catch(function () {
+      hideLoading();
+      alert('校验服务地址失败');
+    });
   }
+
+  document.addEventListener('DOMContentLoaded', function () {
+    runAutoScan();
+    var rescanBtn = document.getElementById('rescanBtn');
+    if (rescanBtn) {
+      rescanBtn.addEventListener('click', function () {
+        runAutoScan();
+      });
+    }
+  });
 </script>
 <!-- 加载层容器 -->
 <div id="loading" class="loading-overlay">
@@ -41,16 +184,24 @@
 <div role="form" class="domain-form" id="domainForm">
   <h1>初始化服务地址</h1>
 
-  <!-- 协议选择+域名输入组合 -->
-  <div class="input-group">
-    <div class="form-group">
-      <input type="text" id="domain" name="domain" placeholder="输入IP地址" required>
-    </div>
+  <div class="scan-panel" id="scanPanel">
+    <p id="scanStatusText" class="scan-status">准备扫描…</p>
+    <p id="scanSubnetText" class="scan-subtext"></p>
+    <p id="scanProgressText" class="scan-subtext"></p>
+    <button type="button" id="rescanBtn" class="secondary-btn">重新扫描</button>
   </div>
-  <button type="submit" onclick="handlerConfirm()">确认服务地址</button>
+
+  <div class="manual-section" id="manualSection" style="display: none;">
+    <p class="manual-hint">输入服务器 IP 或 IP:端口（未填端口时默认 8000）</p>
+    <div class="input-group">
+      <div class="form-group">
+        <input type="text" id="domain" name="domain" placeholder="例如 192.168.1.10 或 192.168.1.10:8000" required>
+      </div>
+    </div>
+    <button type="submit" onclick="handlerConfirm()">确认服务地址</button>
+  </div>
 </div>
 <style type="text/css">
-    /* 基础样式（参考网页1、5） */
     body {
         font-family: 'Helvetica Neue', sans-serif;
         background: #f8f9fa;
@@ -70,20 +221,35 @@
         max-width: 600px;
     }
 
-    /* 组合输入框（参考网页4布局） */
+    .scan-panel {
+        margin-bottom: 1.5rem;
+        padding: 1.25rem;
+        background: #f1f3f5;
+        border-radius: 8px;
+    }
+
+    .scan-status {
+        font-size: 1rem;
+        color: #343a40;
+        margin: 0 0 0.5rem 0;
+    }
+
+    .scan-subtext {
+        font-size: 0.875rem;
+        color: #868e96;
+        margin: 0.25rem 0;
+    }
+
+    .manual-hint {
+        font-size: 0.875rem;
+        color: #495057;
+        margin-bottom: 0.75rem;
+    }
+
     .input-group {
         display: flex;
         gap: 10px;
-        margin: 1.5rem 0;
-    }
-
-    .protocol-select select {
-        padding: 12px;
-        border: 2px solid #e0e0e0;
-        border-radius: 8px;
-        background: #f8f9fa;
-        cursor: pointer;
-        transition: all 0.3s ease;
+        margin: 1rem 0;
     }
 
     .form-group {
@@ -91,7 +257,6 @@
         position: relative;
     }
 
-    /* 输入框验证反馈（增强网页6、7方案） */
     input[type="text"] {
         box-sizing: border-box;
         width: 100%;
@@ -107,28 +272,8 @@
         box-shadow: 0 0 0 3px rgba(77, 171, 247, 0.2);
     }
 
-    input:invalid:not(:placeholder-shown) {
-        border-color: #ff6b6b;
-        animation: shake 0.5s;
-    }
-
-    .error-msg {
-        color: #ff6b6b;
-        font-size: 0.875rem;
-        position: absolute;
-        bottom: -22px;
-        left: 0;
-        opacity: 0;
-        transition: opacity 0.3s;
-    }
-
-    input:invalid:not(:placeholder-shown) + .error-msg {
-        opacity: 1;
-    }
-
-    /* 按钮交互（参考网页1优化） */
-    button[type="submit"] {
-        background: linear-gradient(135deg, #4dabf7, #339af0);
+    button[type="submit"],
+    .secondary-btn {
         color: white;
         padding: 14px 32px;
         border: none;
@@ -138,23 +283,28 @@
         transition: transform 0.2s;
     }
 
+    button[type="submit"] {
+        background: linear-gradient(135deg, #4dabf7, #339af0);
+        width: 100%;
+    }
+
     button[type="submit"]:hover {
         transform: translateY(-2px);
     }
 
-    @keyframes shake {
-        0%, 100% {
-            transform: translateX(0);
-        }
-        25% {
-            transform: translateX(5px);
-        }
-        75% {
-            transform: translateX(-5px);
-        }
+    .secondary-btn {
+        margin-top: 0.75rem;
+        background: #868e96;
+        padding: 10px 20px;
+        font-size: 0.875rem;
     }
-</style>
-<style type="text/css">
+
+    .secondary-btn:disabled {
+        opacity: 0.5;
+        cursor: not-allowed;
+        transform: none;
+    }
+
     .loading-overlay {
         position: fixed;
         top: 0;
@@ -163,7 +313,7 @@
         height: 100%;
         background: rgba(255, 255, 255, 0.9);
         z-index: 9999;
-        display: none; /* 默认隐藏 */
+        display: none;
     }
 
     .spinner {
