@@ -425,7 +425,7 @@ function initIPC(mainWindow) {
     }
   });
 
-  // 网段扫描 gv 服务（8000 + site_config 接口）；进度经 scan-gv-server-progress 推送
+  // 网段扫描：8000 可连且 /api/v1/common/server-time 可访问；进度经 scan-gv-server-progress 推送
   ipcMain.handle('scan-gv-server', async (event) => {
     if (activeGvServerScanAbort) {
       activeGvServerScanAbort.aborted = true;
@@ -474,7 +474,7 @@ function initIPC(mainWindow) {
     const hostPort = extractPortFromHost(normalizedHost, GV_SERVER_PORT);
     const probeResult = await probeServerAtIp(hostIp, { port: hostPort });
     if (!probeResult.ok) {
-      return { ok: false, error: '无法连接此地址或未识别为记账服务' };
+      return { ok: false, error: '无法连接此地址的 8000 端口或未识别为记账服务（server-time）' };
     }
     return {
       ok: true,

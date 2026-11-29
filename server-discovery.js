@@ -1,18 +1,31 @@
 const os = require('os');
+const net = require('net');
 const http = require('http');
 const https = require('https');
 
 /** gv-admin 默认服务端口 */
 const GV_SERVER_PORT = 8000;
 
-/** 站点配置探测路径（须与 Public 单查接口一致） */
+/** 站点配置探测路径（保留导出，供参考） */
 const GV_SITE_CONFIG_PROBE_PATH = '/api/v1/system-config/find-one/site_config';
 
-/** 单 IP 探测超时（毫秒） */
-const PROBE_TIMEOUT_MS = 2500;
+/** 轻量探测：服务器时间（Public，响应体小） */
+const GV_SERVER_TIME_PROBE_PATH = '/api/v1/common/server-time';
+
+/** 手动校验：单 IP HTTPS 超时（毫秒） */
+const PROBE_TIMEOUT_MS = 2000;
+
+/** 自动扫描：TCP 8000 连通超时（毫秒） */
+const SCAN_PORT_TIMEOUT_MS = 450;
+
+/** 自动扫描：server-time HTTPS 超时（毫秒） */
+const SCAN_API_TIMEOUT_MS = 900;
 
 /** 网段扫描并发上限 */
-const SCAN_CONCURRENCY = 28;
+const SCAN_CONCURRENCY = 48;
+
+/** 探测响应体最大读取长度（字节） */
+const PROBE_BODY_MAX_BYTES = 8192;
 
 /** SPA 入口路径后缀（host 含端口，如 192.168.1.5:8000） */
 const ROOT_URL_WEB_PATH = '/gv-public/web/#/';
@@ -43,7 +56,9 @@ function collectIpv4SubnetPrefixes() {
       continue;
     }
     for (const info of interfaceInfos) {
-      if (info.family !== 'IPv4' || info.internal) {
+      const family = info.family;
+      const isIpv4 = family === 'IPv4' || family === 4;
+      if (!isIpv4 || info.internal) {
         continue;
       }
       const address = info.address;
@@ -76,11 +91,11 @@ function buildScanIpList() {
 }
 
 /**
- * 判断 HTTP 响应体是否为 site_config 单查结果。
+ * 判断响应体是否为 server-time（含 ApiResponseModel 包装）。
  * @param {string} bodyText
  * @returns {boolean}
  */
-function isSiteConfigProbeBody(bodyText) {
+function isServerTimeProbeBody(bodyText) {
   if (!bodyText || typeof bodyText !== 'string') {
     return false;
   }
@@ -93,56 +108,128 @@ function isSiteConfigProbeBody(bodyText) {
   if (!parsed || typeof parsed !== 'object') {
     return false;
   }
-  if (parsed.field === 'site_config') {
+  if (typeof parsed.time === 'number' && Number.isFinite(parsed.time)) {
     return true;
   }
-  if (parsed.data && typeof parsed.data === 'object' && parsed.data.field === 'site_config') {
-    return true;
+  if (parsed.data && typeof parsed.data === 'object') {
+    const timeValue = parsed.data.time;
+    if (typeof timeValue === 'number' && Number.isFinite(timeValue)) {
+      return true;
+    }
   }
   return false;
 }
 
 /**
- * 对指定 URL 发起 GET 探测。
- * @param {string} url
- * @param {boolean} useHttps
+ * TCP 探测端口是否可连接。
+ * @param {string} ip
+ * @param {number} port
  * @param {number} timeoutMs
  * @returns {Promise<boolean>}
  */
-function probeUrl(url, useHttps, timeoutMs) {
+function probePortOpen(ip, port, timeoutMs) {
   return new Promise((resolve) => {
+    const socket = new net.Socket();
+    let settled = false;
+    const finish = (open) => {
+      if (settled) {
+        return;
+      }
+      settled = true;
+      socket.destroy();
+      resolve(open === true);
+    };
+    socket.setTimeout(timeoutMs);
+    socket.once('connect', () => finish(true));
+    socket.once('timeout', () => finish(false));
+    socket.once('error', () => finish(false));
+    socket.connect(port, ip);
+  });
+}
+
+/**
+ * HTTPS GET 探测，校验响应体。
+ * @param {string} url
+ * @param {boolean} useHttps
+ * @param {number} timeoutMs
+ * @param {(bodyText: string) => boolean} validateBody
+ * @returns {Promise<boolean>}
+ */
+function probeUrlGet(url, useHttps, timeoutMs, validateBody) {
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = (ok) => {
+      if (settled) {
+        return;
+      }
+      settled = true;
+      resolve(ok === true);
+    };
     const lib = useHttps ? https : http;
     const requestOptions = useHttps ? { rejectUnauthorized: false } : {};
     const request = lib.get(url, requestOptions, (response) => {
       const statusCode = response.statusCode;
       const chunks = [];
+      let totalBytes = 0;
       response.on('data', (chunk) => {
-        chunks.push(chunk);
+        totalBytes += chunk.length;
+        if (totalBytes <= PROBE_BODY_MAX_BYTES) {
+          chunks.push(chunk);
+        }
       });
       response.on('end', () => {
         if (statusCode < 200 || statusCode >= 300) {
-          resolve(false);
+          finish(false);
           return;
         }
         const bodyText = Buffer.concat(chunks).toString('utf8');
-        resolve(isSiteConfigProbeBody(bodyText));
+        finish(validateBody(bodyText));
       });
-      response.on('error', () => {
-        resolve(false);
-      });
+      response.on('error', () => finish(false));
     });
-    request.on('error', () => {
-      resolve(false);
-    });
+    request.on('error', () => finish(false));
     request.setTimeout(timeoutMs, () => {
       request.destroy();
-      resolve(false);
+      finish(false);
     });
   });
 }
 
 /**
- * 探测单个 IP 的 8000 端口是否为 gv 服务（仅 HTTPS，与 root_url 协议一致）。
+ * 网段自动扫描：8000 可连 + HTTPS server-time 可访问。
+ * @param {string} ip
+ * @param {{ signal?: { aborted: boolean } }} [options]
+ * @returns {Promise<{ ok: boolean, ip: string, port: number, scheme: string }>}
+ */
+async function probeGvServerForScan(ip, options) {
+  const port = GV_SERVER_PORT;
+  const signal = options?.signal;
+
+  if (signal?.aborted) {
+    return { ok: false, ip, port, scheme: '' };
+  }
+
+  const portOpen = await probePortOpen(ip, port, SCAN_PORT_TIMEOUT_MS);
+  if (signal?.aborted) {
+    return { ok: false, ip, port, scheme: '' };
+  }
+  if (!portOpen) {
+    return { ok: false, ip, port, scheme: '' };
+  }
+
+  const httpsUrl = `https://${ip}:${port}${GV_SERVER_TIME_PROBE_PATH}`;
+  const apiOk = await probeUrlGet(httpsUrl, true, SCAN_API_TIMEOUT_MS, isServerTimeProbeBody);
+  if (signal?.aborted) {
+    return { ok: false, ip, port, scheme: '' };
+  }
+  if (apiOk) {
+    return { ok: true, ip, port, scheme: 'https' };
+  }
+  return { ok: false, ip, port, scheme: '' };
+}
+
+/**
+ * 手动输入校验：8000 + HTTPS server-time（与自动扫描同一口径）。
  * @param {string} ip
  * @param {{ port?: number, timeoutMs?: number, signal?: { aborted: boolean } }} [options]
  * @returns {Promise<{ ok: boolean, ip: string, port: number, scheme: string }>}
@@ -156,22 +243,24 @@ async function probeServerAtIp(ip, options) {
     return { ok: false, ip, port, scheme: '' };
   }
 
-  const pathQuery = GV_SITE_CONFIG_PROBE_PATH;
-  const httpsUrl = `https://${ip}:${port}${pathQuery}`;
+  const portOpen = await probePortOpen(ip, port, SCAN_PORT_TIMEOUT_MS);
+  if (!portOpen) {
+    return { ok: false, ip, port, scheme: '' };
+  }
 
-  const httpsOk = await probeUrl(httpsUrl, true, timeoutMs);
+  const httpsUrl = `https://${ip}:${port}${GV_SERVER_TIME_PROBE_PATH}`;
+  const apiOk = await probeUrlGet(httpsUrl, true, timeoutMs, isServerTimeProbeBody);
   if (signal?.aborted) {
     return { ok: false, ip, port, scheme: '' };
   }
-  if (httpsOk) {
+  if (apiOk) {
     return { ok: true, ip, port, scheme: 'https' };
   }
-
   return { ok: false, ip, port, scheme: '' };
 }
 
 /**
- * 有限并发按序扫描，返回首个命中 IP。
+ * 有限并发扫描，返回首个命中 IP。
  * @param {{ onProgress?: (payload: object) => void, signal?: { aborted: boolean } }} [options]
  * @returns {Promise<{ found: boolean, ip: string, host: string, rootUrl: string, subnets: string[], scannedCount: number }>}
  */
@@ -221,7 +310,7 @@ async function scanSubnetForGvServer(options) {
       const subnet =
         subnetParts.length >= 3 ? `${subnetParts[0]}.${subnetParts[1]}.${subnetParts[2]}` : '';
 
-      const probeResult = await probeServerAtIp(ip, { signal: abortSignal });
+      const probeResult = await probeGvServerForScan(ip, { signal: abortSignal });
       scannedCount += 1;
       reportProgress(ip, subnet);
 
@@ -266,6 +355,7 @@ async function scanSubnetForGvServer(options) {
 module.exports = {
   GV_SERVER_PORT,
   GV_SITE_CONFIG_PROBE_PATH,
+  GV_SERVER_TIME_PROBE_PATH,
   buildRootUrlFromHost,
   collectIpv4SubnetPrefixes,
   probeServerAtIp,
