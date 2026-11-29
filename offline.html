@@ -16,17 +16,37 @@
   function showLoading() {
     document.getElementById('loading').style.display = 'block';
     document.getElementById('retryBtn').disabled = true;
+    document.getElementById('changeAddrBtn').disabled = true;
   }
 
   function hideLoading() {
     document.getElementById('loading').style.display = 'none';
     document.getElementById('retryBtn').disabled = false;
+    document.getElementById('changeAddrBtn').disabled = false;
   }
 
   // 通知主进程重新加载 root_url
   function handlerRetry() {
     showLoading();
     window.electron.retryRootUrl();
+  }
+
+  // 进入初始化页，重新扫描或手动修改服务地址
+  function handlerChangeAddress() {
+    var confirmed = confirm('将重新扫描或手动输入新的服务地址，确认继续？');
+    if (!confirmed) {
+      return;
+    }
+    showLoading();
+    window.electron.openRootUrlSetup().then(function (result) {
+      if (!result || !result.ok) {
+        hideLoading();
+        alert((result && result.error) ? result.error : '无法打开配置页');
+      }
+    }).catch(function () {
+      hideLoading();
+      alert('无法打开配置页');
+    });
   }
 
   // 展示当前配置的服务地址
@@ -49,7 +69,10 @@
   <h1>无法连接服务</h1>
   <p class="offline-desc">网络离线或服务器不可达，请检查网络后重试</p>
   <p class="offline-host">服务地址：<span id="serverHost">-</span></p>
-  <button type="button" id="retryBtn" onclick="handlerRetry()">重新连接</button>
+  <div class="offline-actions">
+    <button type="button" id="retryBtn" onclick="handlerRetry()">重新连接</button>
+    <button type="button" id="changeAddrBtn" class="secondary-btn" onclick="handlerChangeAddress()">更改服务地址</button>
+  </div>
 </div>
 <style type="text/css">
     body {
@@ -97,9 +120,15 @@
     }
 
     .offline-host {
-        margin: 0 0 2rem;
+        margin: 0 0 1.5rem;
         color: #495057;
         font-size: 0.875rem;
+    }
+
+    .offline-actions {
+        display: flex;
+        flex-direction: column;
+        gap: 12px;
     }
 
     #serverHost {
@@ -120,6 +149,10 @@
 
     button:hover:not(:disabled) {
         transform: translateY(-2px);
+    }
+
+    .secondary-btn {
+        background: #868e96;
     }
 
     button:disabled {

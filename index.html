@@ -167,7 +167,33 @@
     });
   }
 
+  // 若已有 root_url，手动输入区预填 host（从离线页更改地址时方便改端口或 IP）
+  function prefillDomainFromConfig() {
+    if (!window.electron || !window.electron.getLocalConfig) {
+      return;
+    }
+    window.electron.getLocalConfig().then(function (config) {
+      if (!config || !config.root_url) {
+        return;
+      }
+      try {
+        var parsedUrl = new URL(config.root_url);
+        var hostValue = parsedUrl.hostname;
+        if (parsedUrl.port) {
+          hostValue = hostValue + ':' + parsedUrl.port;
+        }
+        var domainInput = document.getElementById('domain');
+        if (domainInput && !domainInput.value) {
+          domainInput.value = hostValue;
+        }
+      } catch (prefillErr) {
+        // 忽略非法 URL
+      }
+    });
+  }
+
   document.addEventListener('DOMContentLoaded', function () {
+    prefillDomainFromConfig();
     runAutoScan();
     var rescanBtn = document.getElementById('rescanBtn');
     if (rescanBtn) {

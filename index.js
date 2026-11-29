@@ -637,6 +637,16 @@ function initIPC(mainWindow) {
     loadRootUrl(mainWindow);
   });
 
+  // 离线页进入服务地址配置（扫描 / 手动，与首次初始化相同）
+  ipcMain.handle('open-root-url-setup', () => {
+    const win = mainWindow;
+    if (!win || win.isDestroyed()) {
+      return { ok: false, error: '主窗口不可用' };
+    }
+    win.loadFile(path.join(__dirname, 'index.html'));
+    return { ok: true };
+  });
+
   // 前端设置桌面快捷方式图标（传入可访问的 .ico 地址）
   ipcMain.handle('set-shortcut-icon', async (event, imageUrl) => {
     if (process.platform !== 'win32') throw new Error('仅支持 Windows');

@@ -134,6 +134,10 @@ contextBridge.exposeInMainWorld('electron', {
   retryRootUrl: () => {
     return ipcRenderer.invoke('retry-root-url');
   },
+  // 离线页：打开服务地址配置页
+  openRootUrlSetup: () => {
+    return ipcRenderer.invoke('open-root-url-setup');
+  },
   // 设置桌面快捷方式图标（传入可访问的 .ico 地址）
   setShortcutIcon: (imageUrl) => {
     return ipcRenderer.invoke('set-shortcut-icon', imageUrl);
